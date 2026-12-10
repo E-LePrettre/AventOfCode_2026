@@ -168,5 +168,170 @@ minimums_diffusion = [
     minimum_region_diffusion(region) for region in regions
 ]
 
-print("Minimums par région en diffusion :", minimums_diffusion)
-print("Partie 2 :", prod(minimums_diffusion))
+#print("Minimums par région en diffusion :", minimums_diffusion)
+#print("Partie 2 :", prod(minimums_diffusion)) ### trop long
+
+"""Calcule les minimums en mode diffusion pour des zones indépendantes."""
+
+from collections import deque
+from heapq import heappop, heappush
+from itertools import combinations, product
+from math import prod
+from pathlib import Path
+import sys
+
+
+DEPLACEMENTS = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+
+
+def preparer_region(region):
+    """Numérote les cases de chaque zone et prépare les transitions."""
+    cases = {}
+    for ligne, texte in enumerate(region.splitlines()):
+        for colonne, symbole in enumerate(texte):
+            if symbole in ".@S":
+                cases[(ligne, colonne)] = symbole
+
+    mouvements, predecesseurs, abris = [], [], []
+
+    for depart, symbole in cases.items():
+        if symbole != "@":
+            continue
+
+        # Le départ porte toujours le numéro 0 dans sa propre zone.
+        positions = [depart]
+        numeros = {depart: 0}
+        for ligne, colonne in positions:
+            for dl, dc in DEPLACEMENTS:
+                voisin = (ligne + dl, colonne + dc)
+                if voisin in cases and voisin not in numeros:
+                    numeros[voisin] = len(positions)
+                    positions.append(voisin)
+
+        abris_zone = [numeros[p] for p in positions if cases[p] == "S"]
+        if len(abris_zone) != 1 or sum(cases[p] == "@" for p in positions) != 1:
+            raise ValueError(f"Un robot et un abri attendus dans la zone de {depart}.")
+
+        # Une transition bloquée renvoie le numéro de la case actuelle.
+        # On calcule aussi les transitions inverses pour le BFS depuis l'abri.
+        transitions = []
+        inverses = [[[] for _ in DEPLACEMENTS] for _ in positions]
+        for numero, (ligne, colonne) in enumerate(positions):
+            destinations = [
+                numeros.get((ligne + dl, colonne + dc), numero)
+                for dl, dc in DEPLACEMENTS
+            ]
+            transitions.append(destinations)
+            for direction, destination in enumerate(destinations):
+                inverses[destination][direction].append(numero)
+
+        mouvements.append(transitions)
+        predecesseurs.append(inverses)
+        abris.append(abris_zone[0])
+
+    return mouvements, predecesseurs, tuple(abris)
+
+
+def distances_vers_abris(predecesseurs, abris, robots, depart=None):
+    """Calcule par BFS inversé les distances pour un sous-groupe."""
+    but = tuple(abris[i] for i in robots)
+    distances = {but: 0}
+    file = deque([but])
+
+    while file:
+        etat = file.popleft()
+        if etat == depart:
+            return distances
+
+        for direction in range(len(DEPLACEMENTS)):
+            # Quels états peuvent produire cet état avec le même ordre ?
+            origines = [
+                predecesseurs[i][position][direction]
+                for i, position in zip(robots, etat)
+            ]
+            for precedent in product(*origines):
+                if precedent not in distances:
+                    distances[precedent] = distances[etat] + 1
+                    file.append(precedent)
+
+    return distances
+
+
+def borne_restante(etat, tables):
+    """Prend le plus grand minimum parmi les sous-groupes de robots."""
+    borne = 0
+    for robots, distances in tables:
+        sous_etat = tuple(etat[i] for i in robots)
+        minimum = distances.get(sous_etat)
+        if minimum is None:
+            # Ce sous-groupe ne peut pas atteindre ses abris depuis cet état.
+            return None
+        borne = max(borne, minimum)
+    return borne
+
+
+def minimum_region_diffusion(region):
+    mouvements, predecesseurs, abris = preparer_region(region)
+    nombre_robots = len(abris)
+    depart = (0,) * nombre_robots
+
+    if nombre_robots <= 2:
+        # Pour un ou deux robots, le BFS inversé résout directement le groupe.
+        distances = distances_vers_abris(
+            predecesseurs, abris, range(nombre_robots), depart
+        )
+        if depart in distances:
+            return distances[depart]
+        raise ValueError("Aucune suite d'ordres ne met tous les robots à l'abri.")
+
+    # Les paires donnent une borne. Pour un grand groupe de petites zones,
+    # les triplets donnent une borne plus précise à un coût raisonnable.
+    sous_groupes = list(combinations(range(nombre_robots), 2))
+    if nombre_robots > 5 and max(map(len, mouvements)) <= 31:
+        sous_groupes.extend(combinations(range(nombre_robots), 3))
+
+    tables = [
+        (robots, distances_vers_abris(predecesseurs, abris, robots))
+        for robots in sous_groupes
+    ]
+
+    estimation = borne_restante(depart, tables)
+    if estimation is None:
+        raise ValueError("Aucune suite d'ordres ne met tous les robots à l'abri.")
+
+    # A* donne la priorité à g + h : ordres envoyés + borne restante.
+    # À priorité égale, -g favorise les états atteints les plus en profondeur.
+    file = [(estimation, 0, depart)]
+    meilleurs_couts = {depart: 0}
+
+    while file:
+        _, cout_oppose, etat = heappop(file)
+        cout = -cout_oppose
+        if meilleurs_couts[etat] != cout:
+            continue
+        if etat == abris:
+            return cout
+
+        nouveau_cout = cout + 1
+        for direction in range(len(DEPLACEMENTS)):
+            suivant = tuple(
+                transitions[position][direction]
+                for transitions, position in zip(mouvements, etat)
+            )
+            if nouveau_cout >= meilleurs_couts.get(suivant, float("inf")):
+                continue
+
+            estimation = borne_restante(suivant, tables)
+            meilleurs_couts[suivant] = nouveau_cout
+            if estimation is not None:
+                heappush(file, (nouveau_cout + estimation, -nouveau_cout, suivant))
+
+    raise ValueError("Aucune suite d'ordres ne met tous les robots à l'abri.")
+
+
+if __name__ == "__main__":
+    chemin = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("input.txt")
+    regions = chemin.read_text(encoding="utf-8").strip().split("\n\n")
+    minimums = [minimum_region_diffusion(region) for region in regions]
+    print("Minimums par région :", minimums)
+    print("Partie 2 :", prod(minimums))
